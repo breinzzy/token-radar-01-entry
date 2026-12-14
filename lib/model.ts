@@ -140,6 +140,19 @@ const FIT_EXCLUDED_CATEGORIES = new Set([
 ]);
 /** Categories the odds fit refuses: same rule, plus liquid restaking (a staked form). */
 const ODDS_EXCLUDED_CATEGORIES = new Set([...FIT_EXCLUDED_CATEGORIES, 'Liquid Restaking']);
+
+/**
+ * The odds peers: dated protocols that could stand on this board or already record a
+ * token (518 on this snapshot, 327 of them recorded). The earlier fit used dated peers
+ * outside the excluded categories (447) and scored Brier 0.154 / AUC 0.859 held out;
+ * the board-or-token peers are the population the board's odds actually describe, and
+ * the same terms score Brier 0.124 / AUC 0.898 on them.
+ */
+export function oddsPeers(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
+    (p) => ageDays(snapshot.as_of, p.listed_at) !== null && (hasToken(p) || isRankable(p)),
+  );
+}
 /** A recorded multiple outside this band is a snapshot artefact, not a price. */
 const MULT_LOW = 0.02;
 const MULT_HIGH = 20;
@@ -202,9 +215,7 @@ export function buildContext(snapshot: Snapshot): ModelContext {
   for (const p of snapshot.protocols) {
     controlGrowth.set(p.slug, (fnv1a(p.slug) % 18001) / 100 - 60);
   }
-  const peers = snapshot.protocols.filter(
-    (p) => ageDays(snapshot.as_of, p.listed_at) !== null && (p.category === null || !ODDS_EXCLUDED_CATEGORIES.has(p.category)),
-  );
+  const peers = oddsPeers(snapshot);
   const base = peers.length === 0 ? 0 : peers.filter(hasToken).length / peers.length;
   const catN = new Map<string, number>();
   const catK = new Map<string, number>();
@@ -823,6 +834,8 @@ function oddsFeatures(p: SnapshotProtocol, asOf: string, ctx: ModelContext | nul
     growth,
     catShare: ctx === null ? 0.5 : (ctx.catShare.get(p.slug) ?? ctx.oddsBaseRate),
     logChains: Math.log(Math.max(1, p.chains.length)),
+    ageBend: Math.log(ageYears) ** 2,
+    versioned: VERSIONED.test(p.name) ? 1 : 0,
     famTok: ctx !== null && (ctx.famTok.get(p.slug) ?? false) ? 1 : 0,
     controlGrowth: ctx === null ? 0 : Math.min(120, Math.max(-60, ctx.controlGrowth.get(p.slug) ?? 0)),
   };
@@ -887,9 +900,7 @@ function aucScore(pred: number[], y: number[]): number {
  * growth is tried last and must be rejected.
  */
 export function fitOdds(snapshot: Snapshot, asOf: string, ctx: ModelContext | null): OddsFit {
-  const peers = snapshot.protocols.filter(
-    (p) => ageDays(asOf, p.listed_at) !== null && (p.category === null || !ODDS_EXCLUDED_CATEGORIES.has(p.category)),
-  );
+  const peers = oddsPeers(snapshot);
   const y = peers.map((p) => (hasToken(p) ? 1 : 0));
   const baseRate = y.reduce((s, v) => s + v, 0) / Math.max(1, y.length);
   const folds = peers.map((p) => fnv1a(p.slug) % 10);
@@ -951,12 +962,16 @@ export function fitOdds(snapshot: Snapshot, asOf: string, ctx: ModelContext | nu
   ];
   let currentTerms = ['const', 'logAge'];
   let currentEval = ageEval;
-  const additions: { label: string; term: string }[] = [
+  const additions: { label: string; term: string; neverKept?: boolean }[] = [
     { label: '+ size, log TVL', term: 'logTVL' },
     { label: '+ 7-day growth', term: 'growth' },
     { label: '+ category share', term: 'catShare' },
     { label: '+ family token', term: 'famTok' },
+    { label: '+ bend in age', term: 'ageBend' },
     { label: '+ chain count', term: 'logChains' },
+    // The versioned flag only marks protocols the board already sets aside, so it is
+    // shown as a leakage control and never kept, however well it scores on the peers.
+    { label: '+ versioned name (leakage control)', term: 'versioned', neverKept: true },
     { label: '+ placebo growth', term: 'controlGrowth' },
   ];
   for (const c of additions) {
@@ -965,7 +980,7 @@ export function fitOdds(snapshot: Snapshot, asOf: string, ctx: ModelContext | nu
     // A term is kept only when it lowers the Brier score in BOTH held-out tests by a
     // real margin (0.0005), not by rounding. The placebo must fail this, or the
     // harness is broken.
-    const helps = r.brier10 < currentEval.brier10 - 0.0005 && r.brierWf < currentEval.brierWf - 0.0005;
+    const helps = !c.neverKept && r.brier10 < currentEval.brier10 - 0.0005 && r.brierWf < currentEval.brierWf - 0.0005;
     termTests.push({ label: c.label, terms, ...strip(r), kept: helps });
     if (helps) {
       currentTerms = terms;
@@ -1514,7 +1529,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     {
       name: 'Odds rise with age',
-      detail: `logistic odds on ${odds.n} aged peers, Brier ${odds.brier10.toFixed(3)} / AUC ${odds.auc10.toFixed(3)} held out vs ${odds.brierBase10.toFixed(3)} for the base rate; odds ${odds.oddsAt[1]!.odds.toFixed(2)} at 6 months, ${odds.oddsAt[5]!.odds.toFixed(2)} at 3 years`,
+      detail: `logistic odds on ${odds.n} board-or-token peers, Brier ${odds.brier10.toFixed(3)} / AUC ${odds.auc10.toFixed(3)} held out vs ${odds.brierBase10.toFixed(3)} for the base rate; odds ${odds.oddsAt[1]!.odds.toFixed(2)} at 6 months, ${odds.oddsAt[5]!.odds.toFixed(2)} at 3 years`,
       pass: odds.oddsAt.every((o, i) => i === 0 || o.odds >= odds.oddsAt[i - 1]!.odds),
     },
     {
@@ -1548,7 +1563,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model_version: 'radar-5',
+    model_version: 'radar-6',
     fit,
     odds,
     farm: FARM,
@@ -1571,9 +1586,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       return { points, intercept, slope: fit.coefs[1]!, q25: fit.quantiles.q25, q75: fit.quantiles.q75 };
     })(),
     oddsRecord: (() => {
-      const aged = snapshot.protocols.filter(
-        (p) => ageDays(snapshot.as_of, p.listed_at) !== null && (p.category === null || !ODDS_EXCLUDED_CATEGORIES.has(p.category)),
-      );
+      const aged = oddsPeers(snapshot);
       const buckets: { label: string; min: number; max: number }[] = [
         { label: '0–1y', min: 0, max: 1 },
         { label: '1–2y', min: 1, max: 2 },

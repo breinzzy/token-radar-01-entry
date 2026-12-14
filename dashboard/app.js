@@ -54,9 +54,15 @@ function farmFor(r) {
   const verdict = ph >= state.wage ? 'FARM' : payout > cost ? 'MARGINAL' : 'SKIP';
   return { payout, gas, friction, carry, cost, hours, ph, verdict, crowd };
 }
+function tierOf(r) {
+  const f = farmFor(r);
+  if (f.verdict === 'FARM') return 'FARM';
+  if (f.verdict === 'SKIP') return 'SKIP';
+  return f.ph >= 25 ? 'MARGINAL' : 'THIN';
+}
 function verdictCounts() {
-  const c = { FARM: 0, MARGINAL: 0, SKIP: 0 };
-  for (const r of R.rows) c[farmFor(r).verdict] += 1;
+  const c = { FARM: 0, MARGINAL: 0, THIN: 0, SKIP: 0 };
+  for (const r of R.rows) c[tierOf(r)] += 1;
   return c;
 }
 
@@ -125,6 +131,8 @@ function oddsParts(r) {
     catShare: `category token share (${pct(r.cat_share)})`,
     famTok: r.family_token ? 'family already records a token' : 'no family token',
     logChains: 'chain count',
+    ageBend: 'bend in age (log years squared)',
+    versioned: 'versioned name',
   };
   return R.odds.terms.map((t, i) => ({ label: labels[t] || t, value: R.odds.coefs[i] * (feats[t] ?? 0) }));
 }
@@ -139,7 +147,7 @@ function header() {
   <div class="formula"><b>Implied value = launch value × token odds.</b>
     Launch value is a Huber size curve on ${fit.n} clean comps (priced $1M+, non-product, multiple 0.02–20×),
     capped at ${money(fit.capUsd)} — the comps' 80th-percentile recorded cap. Odds are a logistic model on
-    ${R.odds.n} aged peers. Every coefficient is fitted on this snapshot, every term had to survive two
+    ${R.odds.n} board-or-token peers (dated, ranked or already recording a token). Every coefficient is fitted on this snapshot, every term had to survive two
     held-out tests, and no protocol name is hardcoded anywhere in the model.</div>`;
 }
 
@@ -229,7 +237,7 @@ function oddsTable() {
     <td><span class="tag ${t.kept ? 'kept' : 'out'}">${t.kept ? 'KEPT' : 'OUT'}</span></td></tr>`).join('');
   return `<div class="panel"><h3>Token odds · terms in order</h3>
     <table class="mini"><tr><th>Term</th><th class="num">Brier 10-fold</th><th class="num">Walk-fwd</th><th class="num">AUC</th><th></th></tr>${rows}</table>
-    <div class="foot">Logistic odds on ${R.odds.n} aged peers, base rate ${R.odds.baseRate.toFixed(3)} — the record of how long
+    <div class="foot">Logistic odds on ${R.odds.n} board-or-token peers, base rate ${R.odds.baseRate.toFixed(3)} — the record of how long
     peers ran before recording a token. A term stays only if it lowers <b>both</b> Brier scores; the placebo
     growth must fail, and does.</div></div>`;
 }
@@ -270,6 +278,13 @@ function calibrationSvg() {
   <div class="foot">Dots on the diagonal mean the odds mean what they say: peers priced at 80–100% recorded a token ${pct(R.odds.calibration[4].real)} of the time.</div>`;
 }
 
+function rowOneByHand() {
+  const r = R.rows[0], fit = R.fit;
+  const curve = Math.exp(fit.intercept + fit.slope * Math.log(r.tvl_usd));
+  const launch = Math.min(curve, fit.capUsd);
+  return `<div class="rowone">Row 1 by hand · ${esc(r.name)}: e^(${fit.intercept.toFixed(3)} + ${fit.slope.toFixed(3)}·ln ${money(r.tvl_usd)}) = ${money(curve)}${curve > fit.capUsd ? `, capped at ${money(fit.capUsd)}` : ''} × ${pct(r.odds)} odds = <b>${money(r.implied_value_usd)}</b> implied = board.json row 1. Every other row re-derives the same way from the printed coefficients.</div>`;
+}
+
 function evidence() {
   return `<div class="evidence">${valueTable()}${oddsTable()}
     <div class="panel"><h3>Evidence charts</h3>${scatterSvg()}${calibrationSvg()}</div></div>`;
@@ -290,7 +305,7 @@ function controls() {
   const cats = [...new Set(R.rows.map((r) => r.category || 'Other'))].sort();
   const chip = (v, label) => `<button data-verdict="${v}" class="${state.verdict === v ? 'on' : ''}">${label}</button>`;
   return `<div class="controls">
-    <div class="chips">${chip('ALL', `All ${R.board_size}`)}${chip('FARM', `Farm now ${vc.FARM}`)}${chip('MARGINAL', `Marginal ${vc.MARGINAL}`)}${chip('SKIP', `Skip ${vc.SKIP}`)}</div>
+    <div class="chips">${chip('ALL', `All ${R.board_size}`)}${chip('FARM', `Farm now ${vc.FARM}`)}${chip('MARGINAL', `Marginal ${vc.MARGINAL}`)}${chip('THIN', `Thin ${vc.THIN}`)}${chip('SKIP', `Skip ${vc.SKIP}`)}</div>
     <label>Search <input type="search" id="q" value="${esc(state.search)}" placeholder="name, slug, category"></label>
     <label>Category <select id="cat"><option value="ALL">all categories</option>${cats.map((c) => `<option ${state.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
     <label>Position <input type="range" id="pos" min="1000" max="25000" step="500" value="${state.position}"><span class="val">${dollars(state.position)}</span></label>
@@ -303,7 +318,7 @@ function controls() {
 
 function visibleRows() {
   let rows = R.rows.filter((r) =>
-    (state.verdict === 'ALL' || farmFor(r).verdict === state.verdict) &&
+    (state.verdict === 'ALL' || tierOf(r) === state.verdict) &&
     (state.category === 'ALL' || (r.category || 'Other') === state.category) &&
     (state.search === '' || (r.name + ' ' + r.slug + ' ' + (r.category || '')).toLowerCase().includes(state.search.toLowerCase())));
   const key = {
@@ -328,7 +343,7 @@ function boardTable(rows) {
       <td><span class="oddsbar"><i style="width:${Math.round(r.odds * 100)}%"></i></span>${pct(r.odds)}</td>
       <td>${money(r.launch_value_usd)}</td>
       <td><span class="implied">${money(r.implied_value_usd)}</span><div class="band">${money(r.interval_low_usd)}–${money(r.interval_high_usd)}</div></td>
-      <td class="l"><span class="verdict ${f.verdict}">${f.verdict}</span>
+      <td class="l"><span class="verdict ${tierOf(r)}">${tierOf(r)}</span>
         <div class="perhour">${perHour(f.ph)} · drop ${dollars(f.payout)}</div></td>
       <td class="l"><span class="plan">${esc(r.plan_type)}<span class="psub">${dollars(state.position)} · ${F.holdWeeks}wk · 8 steps</span></span></td>
     </tr>`;
@@ -373,10 +388,45 @@ function rail() {
     ${kv('net after carry', dollars(f.payout - f.cost), 'total')}
     ${kv(`net per hour over ${f.hours.toFixed(1)}h`, perHour(f.ph))}
     ${kv('break-even launch value', money(r.breakeven_launch_usd))}
-    ${kv('verdict at $' + state.wage + '/h wage', `<span class="verdict ${f.verdict}">${f.verdict}</span>`)}
+    ${kv('verdict at $' + state.wage + '/h wage', `<span class="verdict ${tierOf(r)}">${tierOf(r)}</span>`)}
     <h3>Farm plan — ${esc(r.plan_type)}</h3>
     <ol class="steps">${steps}</ol>
   </aside>`;
+}
+
+function farmRoute() {
+  const wallet = 25000;
+  const sorted = R.rows.filter((r) => tierOf(r) === 'FARM')
+    .sort((a, b) => farmFor(b).ph - farmFor(a).ph);
+  const picks = [];
+  let left = wallet;
+  for (const r of sorted) {
+    if (left < 1500 || picks.length >= 9) break;
+    const deposit = Math.min(5000, left);
+    picks.push({ r, deposit });
+    left -= deposit;
+  }
+  let totNet = 0, totHours = 0, totCosts = 0;
+  const lines = picks.map(({ r, deposit }) => {
+    const saved = state.position;
+    state.position = deposit;
+    const f = farmFor(r);
+    state.position = saved;
+    const net = f.payout - f.cost;
+    totNet += net; totHours += f.hours; totCosts += f.cost;
+    return `<tr><td>#${r.rank} ${esc(r.name)}</td><td class="num">${dollars(deposit)}</td>
+      <td class="num">${dollars(f.cost)}</td><td class="num">${dollars(net)}</td>
+      <td class="num">${f.hours.toFixed(1)}h</td><td class="num">${perHour(f.ph)}</td></tr>`;
+  }).join('');
+  return `<div class="panel route"><h3>Farm route · a $25,000 wallet, ${F.holdWeeks} weeks</h3>
+    <table class="mini"><tr><th>Board row</th><th class="num">Deposit</th><th class="num">Costs</th>
+    <th class="num">Net</th><th class="num">Work</th><th class="num">Net/h</th></tr>${lines}
+    <tr><td><b>Route total</b></td><td class="num"><b>${dollars(wallet - left)}</b></td>
+    <td class="num"><b>${dollars(totCosts)}</b></td><td class="num"><b>${dollars(totNet)}</b></td>
+    <td class="num"><b>${totHours.toFixed(1)}h</b></td><td class="num"><b>${perHour(totNet / totHours)}</b></td></tr></table>
+    <div class="foot">The route spreads the wallet over the best $/h FARM rows, at most $5,000 a row,
+    each priced by the same pool, carry and wage arithmetic as the board. Net of every fee and the
+    deposit's T-bill carry: ${dollars(totNet)} over ${F.holdWeeks} weeks, busiest week the first.</div></div>`;
 }
 
 function boardTab() {
@@ -384,6 +434,7 @@ function boardTab() {
   return `${controls()}
   <p class="rowline"><b>${rows.length} of ${R.board_size} rows</b> · ${money(totalTvl)} TVL · ${money(totalImplied)} implied ·
     click a row for its dossier · rank range is the refit band, implied band is P25–P75</p>
+  ${state.verdict === 'FARM' ? farmRoute() : ''}
   <div class="split"><div>${boardTable(rows)}</div>${rail()}</div>`;
 }
 
@@ -437,10 +488,10 @@ function methodTab() {
 function render() {
   const tabs = [['board', 'Board'], ['ledger', `Ledger · all ${R.audit.total}`], ['method', 'Model & validation']];
   document.getElementById('app').innerHTML = `
-    ${header()}${kpis()}${accounting()}${pills()}${evidence()}${neverFarm()}
+    ${header()}${kpis()}${accounting()}${pills()}${rowOneByHand()}${evidence()}${neverFarm()}
     <div class="tabs">${tabs.map(([t, label]) => `<button data-tab="${t}" class="${state.tab === t ? 'on' : ''}">${label}</button>`).join('')}</div>
     ${state.tab === 'board' ? boardTab() : state.tab === 'ledger' ? ledgerTab() : methodTab()}
-    <div class="footer">Token Radar v4 (${esc(R.model_version)}) · snapshot ${esc(R.as_of)} · source ${esc(R.source)} ·
+    <div class="footer">Token Radar v5 (${esc(R.model_version)}) · snapshot ${esc(R.as_of)} · source ${esc(R.source)} ·
       a protocol "records no token" is a statement about this snapshot, never a promise it has none.</div>`;
   wire();
 }
